@@ -1,0 +1,685 @@
+import os
+import gc
+import json
+import random
+import argparse
+import logging
+from pathlib import Path
+
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras import layers, Model, regularizers
+import pandas as pd
+import cv2
+
+# --------------------------- Logging ---------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    filename='training_ablation_v5_attention.log'
+)
+logger = logging.getLogger(__name__)
+
+# ------------------------- Config ---------------------------------------
+DEEP_SHAPE = (7, 7, 1024)
+FINE_H = 56
+MID_H = 28
+CORR_EXCLUSION_RADIUS = 2
+SEED = 42
+
+ABLATION_CONFIGS = {
+    "baseline": {
+        "use_cscdm": False, "use_spectral": False, "use_corr": False,
+        "description": "ASPP + decoder only, no discrepancy/spectral/matching modules"
+    },
+    "cscdm_only": {
+        "use_cscdm": True, "use_spectral": False, "use_corr": False,
+        "description": "+ Cross-Scale Contextual Discrepancy Module"
+    },
+    "cscdm_spectral": {
+        "use_cscdm": True, "use_spectral": True, "use_corr": False,
+        "description": "+ CSCDM + Dual-Scale Spectral MSA"
+    },
+    "cscdm_corr": {
+        "use_cscdm": True, "use_spectral": False, "use_corr": True,
+        "description": "+ CSCDM + Self-Correlation matching (no spectral)"
+    },
+    "full_model": {
+        "use_cscdm": True, "use_spectral": True, "use_corr": True,
+        "description": "+ CSCDM + Dual-Scale Spectral MSA + Self-Correlation + "
+                        "Attention-Gated skip (proposed)"
+    },
+}
+
+# --------------------------- Reproducibility ----------------------------
+
+def set_global_seed(seed=SEED):
+    os.environ['PYTHONHASHSEED'] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+    try:
+        tf.config.experimental.enable_op_determinism()
+    except Exception as e:
+        logger.warning(f"Could not enable full op determinism: {e}")
+
+
+def setup_gpu():
+    gpus = tf.config.list_physical_devices('GPU')
+    if gpus:
+        try:
+            for gpu in gpus:
+                tf.config.set_memory_growth(gpu, True)
+            logger.info(f"GPU(s) {gpus} initialized with memory growth enabled.")
+        except Exception as e:
+            logger.error(f"Failed to set memory growth: {str(e)}")
+
+# --------------------------- Loss & Metrics ----------------------------
+
+def dice_loss_per_sample(y_true, y_pred, smooth=1e-6):
+    axes = (1, 2, 3)
+    intersection = 2.0 * tf.reduce_sum(y_true * y_pred, axis=axes) + smooth
+    denominator = tf.reduce_sum(y_true, axis=axes) + tf.reduce_sum(y_pred, axis=axes) + smooth
+    dice = 1.0 - (intersection / denominator)
+    return tf.reduce_mean(dice)
+
+
+def custom_loss(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    y_pred = tf.clip_by_value(y_pred, 1e-6, 1.0 - 1e-6)
+
+    dice_term = 1.0 * dice_loss_per_sample(y_true, y_pred)
+
+    edge_true = tf.image.sobel_edges(y_true)
+    edge_pred = tf.image.sobel_edges(y_pred)
+    edge_loss = 0.4 * tf.reduce_mean(tf.abs(edge_true - edge_pred))
+
+    alpha, gamma = 0.25, 2.0
+    pos_term = -alpha * y_true * tf.math.pow(1.0 - y_pred, gamma) * tf.math.log(y_pred)
+    neg_term = -(1.0 - alpha) * (1.0 - y_true) * tf.math.pow(y_pred, gamma) * tf.math.log(1.0 - y_pred)
+    focal = 1.0 * tf.reduce_mean(pos_term + neg_term)
+
+    return dice_term + edge_loss + focal
+
+
+def iou_metric(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred > 0.5, tf.float32)
+    intersection = tf.reduce_sum(y_true * y_pred)
+    union = tf.reduce_sum(y_true) + tf.reduce_sum(y_pred) - intersection
+    return intersection / (union + tf.keras.backend.epsilon())
+
+# ------------------------- CSCDM module ----------------------------------
+
+def cross_scale_contextual_discrepancy_module(x, channels):
+    scales = [1, 2, 4]
+    scale_features = []
+    for scale in scales:
+        conv = layers.Conv2D(channels // 4, (3, 3), dilation_rate=scale, padding='same')(x)
+        conv = layers.BatchNormalization()(conv)
+        conv = layers.Activation('relu')(conv)
+        scale_features.append(conv)
+
+    discrepancy_maps = []
+    for i in range(len(scale_features)):
+        for j in range(i + 1, len(scale_features)):
+            diff = layers.Subtract()([scale_features[i], scale_features[j]])
+            diff = layers.Conv2D(channels // 8, (1, 1), padding='same')(diff)
+            diff = layers.BatchNormalization()(diff)
+            diff = layers.Activation('relu')(diff)
+            discrepancy_maps.append(diff)
+
+    discrepancy = layers.Concatenate()(discrepancy_maps)
+    combined = layers.Conv2D(channels, (1, 1), padding='same')(discrepancy)
+    attention = layers.Activation('sigmoid')(combined)
+    output = layers.Multiply()([x, attention])
+    return output
+
+# ------------------------- Spectral branch (native scale) ---------------
+
+def _fft_mag(t):
+    t_complex = tf.cast(t, tf.complex64)
+    t_chw = tf.transpose(t_complex, [0, 3, 1, 2])
+    fft = tf.signal.fft2d(t_chw)
+    mag = tf.abs(fft)
+    mag = tf.transpose(mag, [0, 2, 3, 1])
+    return tf.cast(mag, tf.float32)
+
+
+def spectral_attention_branch(x, channels, name_prefix):
+    x_proj = layers.Conv2D(channels, (1, 1), padding='same', name=f'{name_prefix}_proj')(x)
+
+    x_freq = layers.Lambda(_fft_mag, name=f'{name_prefix}_fft_mag')(x_proj)
+    x_freq = layers.Lambda(lambda t: tf.math.log1p(t), name=f'{name_prefix}_log_scale')(x_freq)
+    x_freq = layers.BatchNormalization()(x_freq)
+    x_freq = layers.Conv2D(channels, (1, 1), padding='same')(x_freq)
+    x_freq = layers.BatchNormalization()(x_freq)
+    x_freq = layers.Activation('relu')(x_freq)
+    x_freq = layers.Conv2D(channels, (3, 3), padding='same')(x_freq)
+    x_freq = layers.BatchNormalization()(x_freq)
+
+    attention = layers.Conv2D(channels, (1, 1), padding='same')(x_freq)
+    attention = layers.Activation('sigmoid')(attention)
+
+    x_att = layers.Multiply()([x_proj, attention])
+    output = layers.Add()([x_proj, x_att])
+    return output
+
+
+def dual_scale_msa(x_fine, x_mid, channels):
+    feat_fine = spectral_attention_branch(x_fine, channels, name_prefix='msa_fine')
+    feat_mid = spectral_attention_branch(x_mid, channels, name_prefix='msa_mid')
+
+    feat_fine_down = layers.Conv2D(channels, (3, 3), strides=(2, 2), padding='same',
+                                    name='msa_fine_downsample')(feat_fine)
+    feat_fine_down = layers.BatchNormalization()(feat_fine_down)
+    feat_fine_down = layers.Activation('relu')(feat_fine_down)
+
+    fused = layers.Concatenate()([feat_fine_down, feat_mid])
+    fused = layers.Conv2D(channels, (1, 1), padding='same')(fused)
+    fused = layers.BatchNormalization()(fused)
+    fused = layers.Activation('relu')(fused)
+    return fused
+
+# ------------------------- Self-Correlation (feature matching) ----------
+
+def _build_exclusion_mask(H, W, radius):
+    coords = np.array([[i, j] for i in range(H) for j in range(W)])
+    dist = np.sqrt(((coords[:, None, :] - coords[None, :, :]) ** 2).sum(-1))
+    mask = np.where(dist <= radius, -1e4, 0.0).astype(np.float32)
+    return tf.constant(mask)
+
+
+def self_correlation_branch(x, channels, exclusion_radius=CORR_EXCLUSION_RADIUS,
+                             name_prefix='corr'):
+    H, W = x.shape[1], x.shape[2]
+    C = channels
+
+    feat = layers.Conv2D(C, 1, padding='same', name=f'{name_prefix}_proj')(x)
+    feat_norm = layers.Lambda(lambda t: tf.nn.l2_normalize(t, axis=-1),
+                               name=f'{name_prefix}_l2norm')(feat)
+    feat_flat = layers.Reshape((H * W, C))(feat_norm)
+
+    excl_mask = _build_exclusion_mask(H, W, radius=exclusion_radius)
+
+    def _corr_fn(f):
+        corr = tf.linalg.matmul(f, f, transpose_b=True)
+        corr = corr + excl_mask[tf.newaxis, :, :]
+        max_corr = tf.reduce_max(corr, axis=-1)
+        return max_corr
+
+    max_corr = layers.Lambda(_corr_fn, name=f'{name_prefix}_max_sim')(feat_flat)
+    max_corr = layers.Reshape((H, W, 1))(max_corr)
+
+    gate = layers.Conv2D(C, 1, padding='same')(max_corr)
+    gate = layers.BatchNormalization()(gate)
+    gate = layers.Activation('sigmoid')(gate)
+
+    x_proj = layers.Conv2D(C, 1, padding='same')(x)
+    out = layers.Multiply()([x_proj, gate])
+    out = layers.Add()([x_proj, out])
+    return out
+
+# ------------------------- Attention Gate -----------
+
+def attention_gate(x_skip, g, inter_channels, name_prefix='ag'):
+    """
+    Attention-gated skip connection, Attention U-Net style.
+
+    x_skip : the skip-connection feature map to be filtered (native_fine,
+             56x56xC_fine here) -- the "what could be passed through".
+    g      : the decoder's current gating signal (already at the SAME
+             spatial size as x_skip) -- the "what the decoder is currently
+             looking for" (carries CSCDM/spectral/correlation context).
+    inter_channels : bottleneck channel width for the compatibility score.
+
+    Both x_skip and g are projected to a common channel width, summed,
+    passed through ReLU, then a 1x1 conv + sigmoid produces a per-pixel
+    relevance score in [0,1]. x_skip is multiplied by this score before
+    being handed to the decoder -- irrelevant regions are suppressed,
+    boundary-relevant regions pass through.
+
+    Reference: Oktay et al., "Attention U-Net: Learning Where to Look for
+    the Pancreas", 2018 -- a standard, well-established mechanism, not a
+    novel/overclaiming addition.
+    """
+    theta_x = layers.Conv2D(inter_channels, (1, 1), padding='same',
+                             name=f'{name_prefix}_theta_x')(x_skip)
+    phi_g = layers.Conv2D(inter_channels, (1, 1), padding='same',
+                           name=f'{name_prefix}_phi_g')(g)
+
+    combined = layers.Add(name=f'{name_prefix}_add')([theta_x, phi_g])
+    combined = layers.Activation('relu', name=f'{name_prefix}_relu')(combined)
+
+    psi = layers.Conv2D(1, (1, 1), padding='same', name=f'{name_prefix}_psi')(combined)
+    alpha = layers.Activation('sigmoid', name=f'{name_prefix}_sigmoid')(psi)  # (H,W,1)
+
+    x_gated = layers.Multiply(name=f'{name_prefix}_gated')([x_skip, alpha])
+    return x_gated, alpha  # alpha returned too -- useful to visualize later
+
+# ------------------------- Model builder (config-driven) ----------------
+
+def build_model(deep_shape=DEEP_SHAPE, fine_shape=None, mid_shape=None,
+                 use_cscdm=True, use_spectral=True, use_corr=True,
+                 model_name='DeepLabV3_Model'):
+    if fine_shape is None or mid_shape is None:
+        raise ValueError("fine_shape and mid_shape must be provided")
+
+    # --- Deep branch: ASPP (always) + CSCDM (toggle) ---
+    deep_input = layers.Input(shape=deep_shape, name='deep_input')
+    x = deep_input
+    atrous_rates = [6, 12, 18]
+    aspp = []
+    for rate in atrous_rates:
+        conv = layers.Conv2D(256, (3, 3), dilation_rate=rate, padding='same',
+                              kernel_regularizer=regularizers.l2(0.01))(x)
+        conv = layers.BatchNormalization()(conv)
+        conv = layers.Activation('relu')(conv)
+        aspp.append(conv)
+    conv1x1 = layers.Conv2D(256, (1, 1), padding='same',
+                             kernel_regularizer=regularizers.l2(0.01))(x)
+    conv1x1 = layers.BatchNormalization()(conv1x1)
+    conv1x1 = layers.Activation('relu')(conv1x1)
+    aspp.append(conv1x1)
+    x = layers.Concatenate()(aspp)
+
+    if use_cscdm:
+        x = cross_scale_contextual_discrepancy_module(x, channels=x.shape[-1])
+
+    x = layers.Conv2D(256, (1, 1), padding='same',
+                       kernel_regularizer=regularizers.l2(0.01))(x)
+    x = layers.BatchNormalization()(x)
+    x_deep = layers.Activation('relu')(x)  # (7,7,256)
+
+    x_deep_up = layers.UpSampling2D(size=(4, 4), interpolation='bilinear')(x_deep)  # 7x7 -> 28x28
+    x_deep_up = layers.Conv2D(256, (3, 3), padding='same')(x_deep_up)
+    x_deep_up = layers.BatchNormalization()(x_deep_up)
+    x_deep_up = layers.Activation('relu')(x_deep_up)  # (28,28,256)
+
+    fine_input = layers.Input(shape=fine_shape, name='native_fine_input')
+    mid_input = layers.Input(shape=mid_shape, name='native_mid_input')
+
+    branches = [x_deep_up]
+
+    if use_spectral:
+        x_msa = dual_scale_msa(fine_input, mid_input, channels=256)
+        branches.append(x_msa)
+
+    if use_corr:
+        x_corr = self_correlation_branch(mid_input, channels=256)
+        branches.append(x_corr)
+
+    fused = branches[0] if len(branches) == 1 else layers.Concatenate()(branches)
+    fused = layers.Conv2D(256, (1, 1), padding='same',
+                           kernel_regularizer=regularizers.l2(0.01))(fused)
+    fused = layers.BatchNormalization()(fused)
+    fused = layers.Activation('relu')(fused)
+    fused = layers.Dropout(0.3)(fused)
+
+    # --- Decoder: 28x28 -> 224x224, smooth bilinear + attention-gated skip ---
+    d = layers.UpSampling2D(size=(2, 2), interpolation='bilinear')(fused)  # 28x28 -> 56x56
+    d = layers.Conv2D(128, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)  # this IS the gating signal g, already at 56x56
+
+    # Project native_fine to the same channel width as the gating signal,
+    # then apply the attention gate: fine_input is filtered by relevance
+    # to what the decoder (d) is currently looking for.
+    fine_proj = layers.Conv2D(128, (1, 1), padding='same')(fine_input)
+    fine_proj = layers.BatchNormalization()(fine_proj)
+    fine_proj = layers.Activation('relu')(fine_proj)
+
+    fine_gated, attn_map = attention_gate(
+        x_skip=fine_proj, g=d, inter_channels=64, name_prefix='ag_fine'
+    )
+
+    d = layers.Concatenate()([d, fine_gated])
+    d = layers.Conv2D(128, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    d = layers.UpSampling2D(size=(2, 2), interpolation='bilinear')(d)  # 56x56 -> 112x112
+    d = layers.Conv2D(64, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    d = layers.UpSampling2D(size=(2, 2), interpolation='bilinear')(d)  # 112x112 -> 224x224
+    d = layers.Conv2D(32, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    d = layers.Conv2D(32, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    outputs = layers.Conv2D(1, (1, 1), activation='sigmoid', name='mask')(d)
+
+    model = Model([deep_input, fine_input, mid_input], outputs, name=model_name)
+    model.compile(optimizer='adam', loss=custom_loss, metrics=['accuracy', iou_metric])
+    return model
+
+# ------------------------- Data generator (unchanged, .npz) -------------
+
+def data_generator(feature_dir, batch_size):
+    feature_files = [f for f in os.listdir(feature_dir) if f.endswith('_features.npz')]
+    while True:
+        np.random.shuffle(feature_files)
+        for i in range(0, len(feature_files), batch_size):
+            batch_deep, batch_fine, batch_mid, batch_masks = [], [], [], []
+            for f in feature_files[i:i + batch_size]:
+                try:
+                    feat_path = os.path.join(feature_dir, f)
+                    mask_path = feat_path.replace('_features.npz', '_mask.npy')
+
+                    data = np.load(feat_path)
+                    deep_feat = data['deep']
+                    fine_feat = data['native_fine']
+                    mid_feat = data['native_mid']
+                    mask = np.load(mask_path)
+
+                    if deep_feat.shape != DEEP_SHAPE or mask.shape != (224, 224, 1):
+                        continue
+                    if fine_feat.shape[0] != FINE_H or fine_feat.shape[1] != FINE_H:
+                        continue
+                    if mid_feat.shape[0] != MID_H or mid_feat.shape[1] != MID_H:
+                        continue
+
+                    batch_deep.append(deep_feat.astype(np.float32))
+                    batch_fine.append(fine_feat.astype(np.float32))
+                    batch_mid.append(mid_feat.astype(np.float32))
+                    batch_masks.append(mask.astype(np.float32))
+                except Exception as e:
+                    logger.warning(f"Error loading {f}: {str(e)}")
+                    continue
+            if batch_deep:
+                yield (
+                    {
+                        'deep_input': np.array(batch_deep),
+                        'native_fine_input': np.array(batch_fine),
+                        'native_mid_input': np.array(batch_mid),
+                    },
+                    np.array(batch_masks)
+                )
+
+
+def peek_native_shapes(feature_dir):
+    for f in os.listdir(feature_dir):
+        if f.endswith('_features.npz'):
+            data = np.load(os.path.join(feature_dir, f))
+            return data['native_fine'].shape, data['native_mid'].shape
+    raise RuntimeError(f"No .npz feature files found in {feature_dir}")
+
+# ------------------------- Mask diagnosis & regeneration -----------------
+
+GT_MASK_SEARCH_DIRS = [
+    # r"/....../GT_mask",   # <-- replace with real paths
+]
+
+GT_MASK_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp']
+GT_MASK_SUFFIXES = ["", "_gt", "_GT", "_mask", "_Mask"]
+
+
+def scan_masks(feature_dir, max_examples=10):
+    """Run this FIRST on both train and val feature dirs before trusting
+    any training numbers -- reports what fraction of *_mask.npy files are
+    entirely zero."""
+    mask_files = [f for f in os.listdir(feature_dir) if f.endswith('_mask.npy')]
+    zero_count = 0
+    zero_examples = []
+    nonzero_examples = []
+    for f in mask_files:
+        m = np.load(os.path.join(feature_dir, f))
+        if (m > 0.5).sum() == 0:
+            zero_count += 1
+            if len(zero_examples) < max_examples:
+                zero_examples.append(f)
+        else:
+            if len(nonzero_examples) < max_examples:
+                nonzero_examples.append((f, int((m > 0.5).sum())))
+    print(f"Total mask files: {len(mask_files)}")
+    print(f"All-zero masks: {zero_count} ({100 * zero_count / max(1, len(mask_files)):.2f}%)")
+    print("Example ZERO-mask files:", zero_examples)
+    print("Example NON-ZERO-mask files (filename, positive_pixel_count):", nonzero_examples)
+    return zero_examples, nonzero_examples
+
+
+def _find_gt_mask_path(base_name, search_dirs=None):
+    search_dirs = search_dirs or GT_MASK_SEARCH_DIRS
+    for gt_dir in search_dirs:
+        if not os.path.exists(gt_dir):
+            continue
+        for suffix in GT_MASK_SUFFIXES:
+            for ext in GT_MASK_EXTENSIONS:
+                cand = os.path.join(gt_dir, base_name + suffix + ext)
+                if os.path.exists(cand):
+                    return cand
+    return None
+
+
+def regenerate_val_masks(feature_dir, search_dirs=None, target_size=(224, 224),
+                          dry_run=True):
+    """Run scan_masks() first. If all-zero fraction is high, fill in
+    GT_MASK_SEARCH_DIRS with the real GT mask folder(s), call this with
+    dry_run=True to preview match counts, then dry_run=False to actually
+    overwrite the corrupted _mask.npy files. Does NOT touch .npz features."""
+    search_dirs = search_dirs or GT_MASK_SEARCH_DIRS
+    if not search_dirs or all(not os.path.exists(d) for d in search_dirs):
+        print("ERROR: GT_MASK_SEARCH_DIRS is empty or none of the paths exist.")
+        return
+
+    feature_files = [f for f in os.listdir(feature_dir) if f.endswith('_features.npz')]
+    found, missing, fixed = [], [], 0
+
+    for f in feature_files:
+        base = f.replace('_features.npz', '')
+        gt_path = _find_gt_mask_path(base, search_dirs)
+        if gt_path is None:
+            missing.append(base)
+            continue
+        found.append((base, gt_path))
+
+        if not dry_run:
+            gt = cv2.imread(gt_path, cv2.IMREAD_GRAYSCALE)
+            if gt is None:
+                missing.append(base)
+                continue
+            gt_resized = cv2.resize(gt, target_size, interpolation=cv2.INTER_NEAREST)
+            gt_bin = (gt_resized > 127).astype(np.float32)[:, :, np.newaxis]
+            mask_path = os.path.join(feature_dir, base + '_mask.npy')
+            np.save(mask_path, gt_bin)
+            fixed += 1
+
+    print(f"Total feature files checked: {len(feature_files)}")
+    print(f"GT mask FOUND for: {len(found)}")
+    print(f"GT mask MISSING for: {len(missing)}")
+    if missing:
+        print("Example missing base names:", missing[:10])
+    if dry_run:
+        print("\nDRY RUN -- no files were written. Re-run with dry_run=False to fix.")
+    else:
+        print(f"\nMasks actually regenerated/overwritten: {fixed}")
+
+    return found, missing
+
+# ------------------------- Single ablation run ---------------------------
+
+def train_single_ablation(name, cfg, train_feature_dir, val_feature_dir,
+                           output_root, batch_size=4, epochs=100, seed=SEED):
+    set_global_seed(seed)
+    tf.keras.backend.clear_session()
+
+    run_dir = os.path.join(output_root, name)
+    os.makedirs(run_dir, exist_ok=True)
+    model_path = os.path.join(run_dir, f"{name}.h5")
+
+    fine_shape, mid_shape = peek_native_shapes(train_feature_dir)
+
+    model = build_model(
+        deep_shape=DEEP_SHAPE, fine_shape=fine_shape, mid_shape=mid_shape,
+        use_cscdm=cfg["use_cscdm"], use_spectral=cfg["use_spectral"],
+        use_corr=cfg["use_corr"], model_name=name
+    )
+    with open(os.path.join(run_dir, "config.json"), "w") as f:
+        json.dump({"name": name, "seed": seed, **cfg}, f, indent=2)
+
+    output_signature = (
+        {
+            'deep_input': tf.TensorSpec(shape=(None,) + DEEP_SHAPE, dtype=tf.float32),
+            'native_fine_input': tf.TensorSpec(shape=(None,) + fine_shape, dtype=tf.float32),
+            'native_mid_input': tf.TensorSpec(shape=(None,) + mid_shape, dtype=tf.float32),
+        },
+        tf.TensorSpec(shape=(None, 224, 224, 1), dtype=tf.float32)
+    )
+
+    train_dataset = tf.data.Dataset.from_generator(
+        lambda: data_generator(train_feature_dir, batch_size),
+        output_signature=output_signature
+    ).prefetch(tf.data.AUTOTUNE)
+
+    val_dataset = tf.data.Dataset.from_generator(
+        lambda: data_generator(val_feature_dir, batch_size),
+        output_signature=output_signature
+    ).prefetch(tf.data.AUTOTUNE)
+
+    callbacks = [
+        tf.keras.callbacks.ModelCheckpoint(model_path, save_best_only=True,
+                                            monitor='val_loss', mode='min',
+                                            save_weights_only=True, verbose=1),
+        tf.keras.callbacks.CSVLogger(os.path.join(run_dir, "epoch_log.csv")),
+        tf.keras.callbacks.EarlyStopping(monitor='val_loss', patience=10,
+                                          restore_best_weights=True, min_delta=0.001),
+        tf.keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5,
+                                              patience=5, min_lr=1e-6),
+    ]
+
+    train_files = [f for f in os.listdir(train_feature_dir) if f.endswith('_features.npz')]
+    val_files = [f for f in os.listdir(val_feature_dir) if f.endswith('_features.npz')]
+    steps_per_epoch = max(1, len(train_files) // batch_size)
+    validation_steps = max(1, len(val_files) // batch_size)
+
+    logger.info(f"[{name}] Training start. cfg={cfg}")
+    print(f"\n=== Ablation run: {name} ({cfg['description']}) ===")
+
+    history = model.fit(
+        train_dataset,
+        steps_per_epoch=steps_per_epoch,
+        validation_data=val_dataset,
+        validation_steps=validation_steps,
+        epochs=epochs,
+        callbacks=callbacks
+    )
+
+    best_idx = int(np.argmin(history.history['val_loss']))
+    best_metrics = {k: v[best_idx] for k, v in history.history.items()}
+    best_metrics.update({"ablation": name, "best_epoch": best_idx + 1,
+                          "description": cfg["description"]})
+
+    tf.keras.backend.clear_session()
+    gc.collect()
+    return best_metrics
+
+# ------------------------- Run all ablations -----------------------------
+
+def run_all_ablations(train_feature_dir, val_feature_dir, output_root,
+                       batch_size=4, epochs=100, seed=SEED, configs=None):
+    configs = configs or ABLATION_CONFIGS
+    os.makedirs(output_root, exist_ok=True)
+    results = []
+    for name, cfg in configs.items():
+        best_metrics = train_single_ablation(
+            name, cfg, train_feature_dir, val_feature_dir,
+            output_root, batch_size=batch_size, epochs=epochs, seed=seed
+        )
+        results.append(best_metrics)
+        pd.DataFrame(results).to_csv(os.path.join(output_root, "ablation_results.csv"), index=False)
+
+    df = pd.DataFrame(results)
+    print("\n=== Ablation summary (best epoch per run, by val_loss) ===")
+    print(df[['ablation', 'description', 'best_epoch', 'val_loss', 'val_accuracy', 'val_iou_metric']])
+    return df
+
+# ------------------------- Jupyter-friendly entry point -----------------
+# ABLATION_TO_RUN: "full_model" / "baseline" / "cscdm_only" /
+# "cscdm_spectral" / "cscdm_corr" / "ALL"
+#
+# Example (in a notebook cell):
+#     run_in_notebook("full_model", epochs=100, batch_size=4)
+
+ABLATION_TO_RUN = "full_model"
+
+TRAIN_FEATURE_DIR = r"/....../Train_features"
+VAL_FEATURE_DIR = r"/...../Val_features"
+OUTPUT_ROOT = r"/......./Ablations_v5_attention"
+
+
+def run_in_notebook(ablation_name=None, epochs=100, batch_size=4,
+                     train_feature_dir=None, val_feature_dir=None, output_root=None):
+    name = ablation_name or ABLATION_TO_RUN
+    train_dir = train_feature_dir or TRAIN_FEATURE_DIR
+    val_dir = val_feature_dir or VAL_FEATURE_DIR
+    out_root = output_root or OUTPUT_ROOT
+
+    setup_gpu()
+
+    for p in [train_dir, val_dir]:
+        if not os.path.exists(p):
+            print(f"ERROR: Path does not exist: {p}")
+            return None
+
+    if name == "ALL":
+        print(f"Running ALL {len(ABLATION_CONFIGS)} ablation configs sequentially...")
+        return run_all_ablations(train_dir, val_dir, out_root,
+                                  batch_size=batch_size, epochs=epochs)
+
+    if name not in ABLATION_CONFIGS:
+        print(f"Unknown ablation '{name}'. Available: {list(ABLATION_CONFIGS.keys())}")
+        return None
+
+    print(f"Running single ablation: {name} -> {ABLATION_CONFIGS[name]['description']}")
+    return run_all_ablations(train_dir, val_dir, out_root,
+                              batch_size=batch_size, epochs=epochs,
+                              configs={name: ABLATION_CONFIGS[name]})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ablation', type=str, default=None)
+    parser.add_argument('--all', action='store_true')
+    parser.add_argument('--list', action='store_true')
+    parser.add_argument('--epochs', type=int, default=100)
+    parser.add_argument('--batch_size', type=int, default=4)
+    args, _unknown = parser.parse_known_args()
+
+    if args.list:
+        for name, cfg in ABLATION_CONFIGS.items():
+            print(f"{name}: {cfg['description']}")
+        return
+
+    setup_gpu()
+
+    train_feature_dir = TRAIN_FEATURE_DIR
+    val_feature_dir = VAL_FEATURE_DIR
+    output_root = OUTPUT_ROOT
+
+    for p in [train_feature_dir, val_feature_dir]:
+        if not os.path.exists(p):
+            print(f"ERROR: Path does not exist: {p}")
+            return
+
+    if args.all:
+        run_all_ablations(train_feature_dir, val_feature_dir, output_root,
+                           batch_size=args.batch_size, epochs=args.epochs)
+    elif args.ablation:
+        if args.ablation not in ABLATION_CONFIGS:
+            print(f"Unknown ablation '{args.ablation}'. Use --list to see options.")
+            return
+        run_all_ablations(train_feature_dir, val_feature_dir, output_root,
+                           batch_size=args.batch_size, epochs=args.epochs,
+                           configs={args.ablation: ABLATION_CONFIGS[args.ablation]})
+    else:
+        print("Specify --all, --ablation <name>, or --list. See --help.")
+
+
+if __name__ == '__main__':
+    main()
