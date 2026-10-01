@@ -1,0 +1,271 @@
+import os
+import glob
+import time
+import logging
+import numpy as np
+import tensorflow as tf
+import cv2
+
+from tensorflow.keras.applications import DenseNet121
+from tensorflow.keras.preprocessing.image import load_img, img_to_array
+from tensorflow.keras.applications.densenet import preprocess_input
+
+# ------------------------------------------------------------------
+# Logging configuration
+# ------------------------------------------------------------------
+logging.basicConfig(
+    filename='feature_extraction_v2.log',
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# ------------------------------------------------------------------
+# Reproducibility
+# ------------------------------------------------------------------
+tf.random.set_seed(42)
+np.random.seed(42)
+
+# ------------------------------------------------------------------
+# GPU configuration
+# ------------------------------------------------------------------
+gpus = tf.config.list_physical_devices('GPU')
+if gpus:
+    for gpu in gpus:
+        tf.config.experimental.set_memory_growth(gpu, True)
+    logger.info("GPU memory growth enabled.")
+else:
+    logger.info("Running on CPU.")
+
+# ------------------------------------------------------------------
+# Dataset paths (Training & Validation only)
+# ------------------------------------------------------------------
+train_image_dirs = [
+    r"E:\SEEMA DOC\DEEPLAB_V3+_data\IMAGE"
+]
+train_mask_dirs = [
+    r"E:\SEEMA DOC\DEEPLAB_V3+_data\MASK"
+]
+
+val_image_dirs = [
+    r"H:\......\image"
+]
+val_mask_dirs = [
+    r"H:\.....\mask"
+]
+
+train_feature_dir = r"E:\.....\Train_features"
+val_feature_dir   = r"H:\.....\Val_features"
+
+os.makedirs(train_feature_dir, exist_ok=True)
+os.makedirs(val_feature_dir, exist_ok=True)
+
+# ------------------------------------------------------------------
+# Native scales for the dual-scale MSA module.
+# Scale A: finer/shallower (Dense Block 1 end)  -> genuinely different
+#          receptive field & frequency content than Scale B.
+# Scale B: the one used previously (Dense Block 2 end).
+# ------------------------------------------------------------------
+NATIVE_HW_FINE = 56    # Scale A
+NATIVE_HW_MID = 28     # Scale B
+
+# ------------------------------------------------------------------
+# Mask processing
+# ------------------------------------------------------------------
+def process_mask(mask_path):
+    mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        raise ValueError("Mask could not be loaded")
+    mask = cv2.resize(mask, (224, 224), interpolation=cv2.INTER_NEAREST)
+    mask = (mask > 127).astype(np.float32)
+    mask = mask[:, :, np.newaxis]
+    return mask
+
+# ------------------------------------------------------------------
+# Robust layer lookup: find the LAST layer whose output spatial size
+# matches target_hw (most refined features at that resolution, i.e.
+# the final concat of the corresponding dense block before the next
+# transition/downsampling). Shape-based, so it is robust across
+# TensorFlow/Keras versions where exact layer names can differ.
+# ------------------------------------------------------------------
+def _dump_layer_shapes(model, log_path='layer_shapes_debug.txt'):
+    """Diagnostic helper: writes every layer's name + output shape to a file
+    so mismatches can be inspected quickly without another round trip."""
+    lines = []
+    for layer in model.layers:
+        try:
+            out = layer.output
+            if isinstance(out, list):
+                out = out[0]
+            shape = tuple(out.shape)
+        except Exception as e:
+            shape = f"<unavailable: {e}>"
+        lines.append(f"{layer.name}\t{shape}")
+    with open(log_path, 'w') as f:
+        f.write("\n".join(lines))
+    logger.info(f"Dumped {len(lines)} layer shapes to {log_path}")
+    print(f"[DEBUG] Dumped all layer shapes to {log_path} for inspection.")
+
+
+def find_native_skip_layer(model, target_hw, exclude_names=None):
+    exclude_names = exclude_names or set()
+    candidates = []
+    for layer in model.layers:
+        if layer.name in exclude_names:
+            continue
+        try:
+            out = layer.output
+        except Exception:
+            continue
+        if isinstance(out, list):
+            out = out[0]
+        shape = out.shape  # KerasTensor shape, e.g. (None, 28, 28, 128)
+        if shape is None or len(shape) != 4:
+            continue
+        h, w = shape[1], shape[2]
+        if h == target_hw and w == target_hw:
+            candidates.append(layer)
+
+    if not candidates:
+        _dump_layer_shapes(model)
+        raise RuntimeError(
+            f"No layer found with spatial size ({target_hw}, {target_hw}). "
+            f"Check 'layer_shapes_debug.txt' (just written) to see every "
+            f"layer's actual output shape, then set the layer name manually "
+            f"if needed."
+        )
+
+    chosen = candidates[-1]
+    logger.info(f"Native skip layer for {target_hw}x{target_hw}: '{chosen.name}' "
+                f"shape {tuple(chosen.output.shape)}")
+    print(f"[INFO] Native {target_hw}x{target_hw} skip layer: '{chosen.name}' "
+          f"(output shape: {tuple(chosen.output.shape)})")
+    return chosen
+
+# ------------------------------------------------------------------
+# Feature extraction function
+# ------------------------------------------------------------------
+def extract_features(image_dirs, mask_dirs, output_dir, dataset_type, batch_size=32):
+
+    logger.info(f"Starting feature extraction for {dataset_type} set")
+
+    backbone = DenseNet121(
+        include_top=False,
+        weights='imagenet',
+        input_shape=(224, 224, 3)
+    )
+
+    # Deep semantic features (CSCDM input) -- final backbone output
+    deep_output = backbone.get_layer('relu').output
+    logger.info(f"Deep (CSCDM) layer: 'relu' shape {tuple(deep_output.shape)}")
+    print(f"[INFO] Deep (CSCDM) layer: 'relu' (output shape: {tuple(deep_output.shape)})")
+
+    # Two genuine native-resolution skip connections (dual-scale MSA input)
+    mid_layer = find_native_skip_layer(backbone, NATIVE_HW_MID)
+    fine_layer = find_native_skip_layer(backbone, NATIVE_HW_FINE, exclude_names={mid_layer.name})
+
+    feature_model = tf.keras.Model(
+        inputs=backbone.input,
+        outputs=[deep_output, mid_layer.output, fine_layer.output]
+    )
+
+    image_files = []
+    for img_dir in image_dirs:
+        for ext in ['*.jpg', '*.png', '*.bmp', '*.tif', '*.tiff']:
+            image_files.extend(glob.glob(os.path.join(img_dir, ext)))
+    image_files = sorted(image_files)
+
+    if len(image_files) == 0:
+        raise RuntimeError("No images found for feature extraction")
+
+    processed = 0
+    skipped = 0
+    start_time = time.time()
+
+    for i in range(0, len(image_files), batch_size):
+        batch_paths = image_files[i:i + batch_size]
+
+        images = []
+        filenames = []
+        mask_paths = []
+
+        for img_path in batch_paths:
+            try:
+                img = load_img(img_path, target_size=(224, 224))
+                img_array = img_to_array(img)
+                filename = os.path.splitext(os.path.basename(img_path))[0]
+
+                mask_path = None
+                for mdir in mask_dirs:
+                    for ext in ['png', 'jpg', 'bmp', 'tif']:
+                        candidate = os.path.join(mdir, f"{filename}_mask.{ext}")
+                        if os.path.exists(candidate):
+                            mask_path = candidate
+                            break
+                        candidate = os.path.join(mdir, f"{filename}_gt.{ext}")
+                        if os.path.exists(candidate):
+                            mask_path = candidate
+                            break
+                    if mask_path:
+                        break
+
+                if mask_path is None:
+                    mask = np.zeros((224, 224, 1), dtype=np.float32)
+                else:
+                    mask = process_mask(mask_path)
+
+                images.append(img_array)
+                filenames.append(filename)
+                mask_paths.append(mask)
+
+            except Exception as e:
+                logger.warning(f"Skipping image {img_path}: {str(e)}")
+                skipped += 1
+
+        if len(images) == 0:
+            continue
+
+        images = preprocess_input(np.array(images))
+        deep_features, mid_features, fine_features = feature_model.predict(images, verbose=0)
+
+        for j, fname in enumerate(filenames):
+            np.savez(
+                os.path.join(output_dir, f"{fname}_features.npz"),
+                deep=deep_features[j],      # 7x7xC   -> CSCDM
+                native_mid=mid_features[j],  # 28x28xC -> MSA scale B
+                native_fine=fine_features[j]  # 56x56xC -> MSA scale A
+            )
+            np.save(os.path.join(output_dir, f"{fname}_mask.npy"), mask_paths[j])
+            processed += 1
+
+        elapsed = time.time() - start_time
+        logger.info(f"{dataset_type}: {processed} processed, {skipped} skipped, time {elapsed:.2f}s")
+
+    logger.info(f"Completed {dataset_type} feature extraction")
+
+# ------------------------------------------------------------------
+# Main execution
+# ------------------------------------------------------------------
+def main():
+    for out_dir in [train_feature_dir, val_feature_dir]:
+        for f in glob.glob(os.path.join(out_dir, "*.npy")):
+            os.remove(f)
+        for f in glob.glob(os.path.join(out_dir, "*.npz")):
+            os.remove(f)
+
+    extract_features(
+        image_dirs=train_image_dirs,
+        mask_dirs=train_mask_dirs,
+        output_dir=train_feature_dir,
+        dataset_type='train'
+    )
+
+    extract_features(
+        image_dirs=val_image_dirs,
+        mask_dirs=val_mask_dirs,
+        output_dir=val_feature_dir,
+        dataset_type='validation'
+    )
+
+if __name__ == "__main__":
+    main()
