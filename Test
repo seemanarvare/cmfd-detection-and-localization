@@ -1,0 +1,489 @@
+import os
+import glob
+import time
+import json
+import logging
+import math
+
+import numpy as np
+import pandas as pd
+import cv2
+import tensorflow as tf
+from tensorflow.keras import layers, Model, regularizers
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    filename='testing_all_ablations.log'
+)
+logger = logging.getLogger(__name__)
+
+# ------------------------- Config ---------------------------------------
+DEEP_SHAPE = (7, 7, 1024)
+FINE_H = 56
+MID_H = 28
+CORR_EXCLUSION_RADIUS = 2
+MASK_SUFFIX_PATTERNS = ["", "_mask", "_gt", "_GT", "_Mask", "_MASK"]
+MASK_EXTENSIONS = ['png', 'jpg', 'jpeg', 'bmp', 'tif', 'tiff']
+
+ABLATION_CONFIGS = {
+    "baseline": {"use_cscdm": False, "use_spectral": False, "use_corr": False,
+                 "description": "ASPP + decoder only"},
+    "cscdm_only": {"use_cscdm": True, "use_spectral": False, "use_corr": False,
+                   "description": "+ CSCDM"},
+    "cscdm_spectral": {"use_cscdm": True, "use_spectral": True, "use_corr": False,
+                        "description": "+ CSCDM + Dual-Scale Spectral MSA"},
+    "cscdm_corr": {"use_cscdm": True, "use_spectral": False, "use_corr": True,
+                   "description": "+ CSCDM + Self-Correlation"},
+    "full_model": {"use_cscdm": True, "use_spectral": True, "use_corr": True,
+                   "description": "+ CSCDM + Dual-Scale Spectral MSA + Self-Correlation "
+                                   "+ Attention-Gated skip (proposed)"},
+}
+
+# --------------------------- GPU setup ---------------------------------
+gpus = tf.config.list_physical_devices('GPU')
+if gpus:
+    for gpu in gpus:
+        tf.config.set_memory_growth(gpu, True)
+
+# ------------------------- Loss/metric (needed to load model) -----------
+
+def dice_loss_per_sample(y_true, y_pred, smooth=1e-6):
+    axes = (1, 2, 3)
+    intersection = 2.0 * tf.reduce_sum(y_true * y_pred, axis=axes) + smooth
+    denominator = tf.reduce_sum(y_true, axis=axes) + tf.reduce_sum(y_pred, axis=axes) + smooth
+    dice = 1.0 - (intersection / denominator)
+    return tf.reduce_mean(dice)
+
+
+def custom_loss(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    y_pred = tf.clip_by_value(y_pred, 1e-6, 1.0 - 1e-6)
+    dice_term = 1.0 * dice_loss_per_sample(y_true, y_pred)
+    edge_true = tf.image.sobel_edges(y_true)
+    edge_pred = tf.image.sobel_edges(y_pred)
+    edge_loss = 0.4 * tf.reduce_mean(tf.abs(edge_true - edge_pred))
+    alpha, gamma = 0.25, 2.0
+    pos_term = -alpha * y_true * tf.math.pow(1.0 - y_pred, gamma) * tf.math.log(y_pred)
+    neg_term = -(1.0 - alpha) * (1.0 - y_true) * tf.math.pow(y_pred, gamma) * tf.math.log(1.0 - y_pred)
+    focal = 1.0 * tf.reduce_mean(pos_term + neg_term)
+    return dice_term + edge_loss + focal
+
+
+def iou_metric(y_true, y_pred):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred > 0.5, tf.float32)
+    intersection = tf.reduce_sum(y_true * y_pred)
+    union = tf.reduce_sum(y_true) + tf.reduce_sum(y_pred) - intersection
+    return intersection / (union + tf.keras.backend.epsilon())
+
+# ------------------------- Model architecture (must match v5 training) ---
+
+def cross_scale_contextual_discrepancy_module(x, channels):
+    scales = [1, 2, 4]
+    scale_features = []
+    for scale in scales:
+        conv = layers.Conv2D(channels // 4, (3, 3), dilation_rate=scale, padding='same')(x)
+        conv = layers.BatchNormalization()(conv)
+        conv = layers.Activation('relu')(conv)
+        scale_features.append(conv)
+    discrepancy_maps = []
+    for i in range(len(scale_features)):
+        for j in range(i + 1, len(scale_features)):
+            diff = layers.Subtract()([scale_features[i], scale_features[j]])
+            diff = layers.Conv2D(channels // 8, (1, 1), padding='same')(diff)
+            diff = layers.BatchNormalization()(diff)
+            diff = layers.Activation('relu')(diff)
+            discrepancy_maps.append(diff)
+    discrepancy = layers.Concatenate()(discrepancy_maps)
+    combined = layers.Conv2D(channels, (1, 1), padding='same')(discrepancy)
+    attention = layers.Activation('sigmoid')(combined)
+    output = layers.Multiply()([x, attention])
+    return output
+
+
+def _fft_mag(t):
+    t_complex = tf.cast(t, tf.complex64)
+    t_chw = tf.transpose(t_complex, [0, 3, 1, 2])
+    fft = tf.signal.fft2d(t_chw)
+    mag = tf.abs(fft)
+    mag = tf.transpose(mag, [0, 2, 3, 1])
+    return tf.cast(mag, tf.float32)
+
+
+def spectral_attention_branch(x, channels, name_prefix):
+    x_proj = layers.Conv2D(channels, (1, 1), padding='same', name=f'{name_prefix}_proj')(x)
+    x_freq = layers.Lambda(_fft_mag, name=f'{name_prefix}_fft_mag')(x_proj)
+    x_freq = layers.Lambda(lambda t: tf.math.log1p(t), name=f'{name_prefix}_log_scale')(x_freq)
+    x_freq = layers.BatchNormalization()(x_freq)
+    x_freq = layers.Conv2D(channels, (1, 1), padding='same')(x_freq)
+    x_freq = layers.BatchNormalization()(x_freq)
+    x_freq = layers.Activation('relu')(x_freq)
+    x_freq = layers.Conv2D(channels, (3, 3), padding='same')(x_freq)
+    x_freq = layers.BatchNormalization()(x_freq)
+    attention = layers.Conv2D(channels, (1, 1), padding='same')(x_freq)
+    attention = layers.Activation('sigmoid')(attention)
+    x_att = layers.Multiply()([x_proj, attention])
+    output = layers.Add()([x_proj, x_att])
+    return output
+
+
+def dual_scale_msa(x_fine, x_mid, channels):
+    feat_fine = spectral_attention_branch(x_fine, channels, name_prefix='msa_fine')
+    feat_mid = spectral_attention_branch(x_mid, channels, name_prefix='msa_mid')
+    feat_fine_down = layers.Conv2D(channels, (3, 3), strides=(2, 2), padding='same',
+                                    name='msa_fine_downsample')(feat_fine)
+    feat_fine_down = layers.BatchNormalization()(feat_fine_down)
+    feat_fine_down = layers.Activation('relu')(feat_fine_down)
+    fused = layers.Concatenate()([feat_fine_down, feat_mid])
+    fused = layers.Conv2D(channels, (1, 1), padding='same')(fused)
+    fused = layers.BatchNormalization()(fused)
+    fused = layers.Activation('relu')(fused)
+    return fused
+
+
+def _build_exclusion_mask(H, W, radius):
+    coords = np.array([[i, j] for i in range(H) for j in range(W)])
+    dist = np.sqrt(((coords[:, None, :] - coords[None, :, :]) ** 2).sum(-1))
+    mask = np.where(dist <= radius, -1e4, 0.0).astype(np.float32)
+    return tf.constant(mask)
+
+
+def self_correlation_branch(x, channels, exclusion_radius=CORR_EXCLUSION_RADIUS, name_prefix='corr'):
+    H, W = x.shape[1], x.shape[2]
+    C = channels
+    feat = layers.Conv2D(C, 1, padding='same', name=f'{name_prefix}_proj')(x)
+    feat_norm = layers.Lambda(lambda t: tf.nn.l2_normalize(t, axis=-1), name=f'{name_prefix}_l2norm')(feat)
+    feat_flat = layers.Reshape((H * W, C))(feat_norm)
+    excl_mask = _build_exclusion_mask(H, W, radius=exclusion_radius)
+
+    def _corr_fn(f):
+        corr = tf.linalg.matmul(f, f, transpose_b=True)
+        corr = corr + excl_mask[tf.newaxis, :, :]
+        max_corr = tf.reduce_max(corr, axis=-1)
+        return max_corr
+
+    max_corr = layers.Lambda(_corr_fn, name=f'{name_prefix}_max_sim')(feat_flat)
+    max_corr = layers.Reshape((H, W, 1))(max_corr)
+    gate = layers.Conv2D(C, 1, padding='same')(max_corr)
+    gate = layers.BatchNormalization()(gate)
+    gate = layers.Activation('sigmoid')(gate)
+    x_proj = layers.Conv2D(C, 1, padding='same')(x)
+    out = layers.Multiply()([x_proj, gate])
+    out = layers.Add()([x_proj, out])
+    return out
+
+
+def attention_gate(x_skip, g, inter_channels, name_prefix='ag'):
+    theta_x = layers.Conv2D(inter_channels, (1, 1), padding='same', name=f'{name_prefix}_theta_x')(x_skip)
+    phi_g = layers.Conv2D(inter_channels, (1, 1), padding='same', name=f'{name_prefix}_phi_g')(g)
+    combined = layers.Add(name=f'{name_prefix}_add')([theta_x, phi_g])
+    combined = layers.Activation('relu', name=f'{name_prefix}_relu')(combined)
+    psi = layers.Conv2D(1, (1, 1), padding='same', name=f'{name_prefix}_psi')(combined)
+    alpha = layers.Activation('sigmoid', name=f'{name_prefix}_sigmoid')(psi)
+    x_gated = layers.Multiply(name=f'{name_prefix}_gated')([x_skip, alpha])
+    return x_gated, alpha
+
+
+def build_model(deep_shape=DEEP_SHAPE, fine_shape=None, mid_shape=None,
+                 use_cscdm=True, use_spectral=True, use_corr=True,
+                 model_name='DeepLabV3_Model'):
+    deep_input = layers.Input(shape=deep_shape, name='deep_input')
+    x = deep_input
+    atrous_rates = [6, 12, 18]
+    aspp = []
+    for rate in atrous_rates:
+        conv = layers.Conv2D(256, (3, 3), dilation_rate=rate, padding='same',
+                              kernel_regularizer=regularizers.l2(0.01))(x)
+        conv = layers.BatchNormalization()(conv)
+        conv = layers.Activation('relu')(conv)
+        aspp.append(conv)
+    conv1x1 = layers.Conv2D(256, (1, 1), padding='same', kernel_regularizer=regularizers.l2(0.01))(x)
+    conv1x1 = layers.BatchNormalization()(conv1x1)
+    conv1x1 = layers.Activation('relu')(conv1x1)
+    aspp.append(conv1x1)
+    x = layers.Concatenate()(aspp)
+
+    if use_cscdm:
+        x = cross_scale_contextual_discrepancy_module(x, channels=x.shape[-1])
+
+    x = layers.Conv2D(256, (1, 1), padding='same', kernel_regularizer=regularizers.l2(0.01))(x)
+    x = layers.BatchNormalization()(x)
+    x_deep = layers.Activation('relu')(x)
+
+    x_deep_up = layers.UpSampling2D(size=(4, 4), interpolation='bilinear')(x_deep)
+    x_deep_up = layers.Conv2D(256, (3, 3), padding='same')(x_deep_up)
+    x_deep_up = layers.BatchNormalization()(x_deep_up)
+    x_deep_up = layers.Activation('relu')(x_deep_up)
+
+    fine_input = layers.Input(shape=fine_shape, name='native_fine_input')
+    mid_input = layers.Input(shape=mid_shape, name='native_mid_input')
+
+    branches = [x_deep_up]
+    if use_spectral:
+        x_msa = dual_scale_msa(fine_input, mid_input, channels=256)
+        branches.append(x_msa)
+    if use_corr:
+        x_corr = self_correlation_branch(mid_input, channels=256)
+        branches.append(x_corr)
+
+    fused = branches[0] if len(branches) == 1 else layers.Concatenate()(branches)
+    fused = layers.Conv2D(256, (1, 1), padding='same', kernel_regularizer=regularizers.l2(0.01))(fused)
+    fused = layers.BatchNormalization()(fused)
+    fused = layers.Activation('relu')(fused)
+    fused = layers.Dropout(0.3)(fused)
+
+    d = layers.UpSampling2D(size=(2, 2), interpolation='bilinear')(fused)
+    d = layers.Conv2D(128, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    fine_proj = layers.Conv2D(128, (1, 1), padding='same')(fine_input)
+    fine_proj = layers.BatchNormalization()(fine_proj)
+    fine_proj = layers.Activation('relu')(fine_proj)
+
+    fine_gated, attn_map = attention_gate(x_skip=fine_proj, g=d, inter_channels=64, name_prefix='ag_fine')
+
+    d = layers.Concatenate()([d, fine_gated])
+    d = layers.Conv2D(128, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    d = layers.UpSampling2D(size=(2, 2), interpolation='bilinear')(d)
+    d = layers.Conv2D(64, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    d = layers.UpSampling2D(size=(2, 2), interpolation='bilinear')(d)
+    d = layers.Conv2D(32, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    d = layers.Conv2D(32, (3, 3), padding='same')(d)
+    d = layers.BatchNormalization()(d)
+    d = layers.Activation('relu')(d)
+
+    outputs = layers.Conv2D(1, (1, 1), activation='sigmoid', name='mask')(d)
+    model = Model([deep_input, fine_input, mid_input], outputs, name=model_name)
+    model.compile(optimizer='adam', loss=custom_loss, metrics=['accuracy', iou_metric])
+    return model
+
+# ------------------------- Metrics ---------------------------------------
+
+def compute_metrics_np(y_true, y_pred):
+    if y_true.ndim == 3 and y_true.shape[2] == 1:
+        y_true = y_true[:, :, 0]
+    if y_pred.ndim == 3 and y_pred.shape[2] == 1:
+        y_pred = y_pred[:, :, 0]
+    y_true_bin = (y_true > 0.5).astype(np.uint8).flatten()
+    y_pred_bin = (y_pred > 0.5).astype(np.uint8).flatten()
+
+    if np.sum(y_true_bin) == 0 or np.sum(y_true_bin) == y_true_bin.size:
+        return {"IoU": 0.0, "F1": 0.0, "Precision": 0.0, "Recall": 0.0,
+                "Accuracy": float(np.mean(y_true_bin == y_pred_bin)),
+                "TP": 0, "FP": 0, "TN": 0, "FN": 0, "MCC": 0.0}
+
+    tp = int(np.sum((y_true_bin == 1) & (y_pred_bin == 1)))
+    tn = int(np.sum((y_true_bin == 0) & (y_pred_bin == 0)))
+    fp = int(np.sum((y_true_bin == 0) & (y_pred_bin == 1)))
+    fn = int(np.sum((y_true_bin == 1) & (y_pred_bin == 0)))
+
+    precision = tp / (tp + fp + 1e-6)
+    recall = tp / (tp + fn + 1e-6)
+    f1 = 2 * precision * recall / (precision + recall + 1e-6)
+    accuracy = (tp + tn) / (tp + tn + fp + fn + 1e-6)
+    iou = tp / (tp + fp + fn + 1e-6)
+
+    # Matthews Correlation Coefficient
+    mcc_num = (tp * tn - fp * fn)
+    mcc_den = math.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn) + 1e-12)
+    mcc = float(mcc_num / mcc_den) if mcc_den > 0 else 0.0
+
+    return {"IoU": float(iou), "F1": float(f1), "Precision": float(precision),
+            "Recall": float(recall), "Accuracy": float(accuracy), "MCC": mcc,
+            "TP": tp, "FP": fp, "TN": tn, "FN": fn}
+
+
+def find_mask_path(filename, mask_dirs):
+    for mdir in mask_dirs:
+        for suffix in MASK_SUFFIX_PATTERNS:
+            for ext in MASK_EXTENSIONS:
+                for ext_variant in (ext, ext.upper()):
+                    candidate = os.path.join(mdir, f"{filename}{suffix}.{ext_variant}")
+                    if os.path.exists(candidate):
+                        return candidate
+    return None
+
+
+def locate_weights(ablation_name, explicit_path, search_root):
+    """Uses explicit_path if given and it exists; otherwise searches
+    search_root recursively for '{ablation_name}.h5'."""
+    if explicit_path and os.path.exists(explicit_path):
+        return explicit_path
+    if explicit_path:
+        print(f"[WARNING] Given path for '{ablation_name}' not found: {explicit_path}. "
+              f"Searching under {search_root} instead...")
+    if not search_root or not os.path.exists(search_root):
+        return None
+    matches = glob.glob(os.path.join(search_root, '**', f'{ablation_name}.h5'), recursive=True)
+    if len(matches) == 0:
+        return None
+    if len(matches) > 1:
+        print(f"[WARNING] Multiple weight files found for '{ablation_name}', using the first:")
+        for m in matches:
+            print(f"    {m}")
+    return matches[0]
+
+# ------------------------- Evaluate one config ----------------------------
+
+def evaluate_one(ablation_name, cfg, weights_path, test_feature_dir, test_mask_dirs, output_dir):
+    os.makedirs(output_dir, exist_ok=True)
+
+    feature_files = sorted([f for f in os.listdir(test_feature_dir) if f.endswith('_features.npz')])
+    if len(feature_files) == 0:
+        raise RuntimeError(f"No .npz feature files found in {test_feature_dir}")
+
+    sample = np.load(os.path.join(test_feature_dir, feature_files[0]))
+    fine_shape = sample['native_fine'].shape
+    mid_shape = sample['native_mid'].shape
+
+    tf.keras.backend.clear_session()
+    model = build_model(deep_shape=DEEP_SHAPE, fine_shape=fine_shape, mid_shape=mid_shape,
+                         use_cscdm=cfg["use_cscdm"], use_spectral=cfg["use_spectral"],
+                         use_corr=cfg["use_corr"], model_name=ablation_name)
+    model.load_weights(weights_path)
+    total_params = model.count_params()
+
+    all_metrics = []
+    inference_times = []
+    missing_gt = 0
+
+    for idx, feat_file in enumerate(feature_files):
+        base = feat_file.replace('_features.npz', '')
+        try:
+            data = np.load(os.path.join(test_feature_dir, feat_file))
+            deep_feat = np.expand_dims(data['deep'].astype(np.float32), axis=0)
+            fine_feat = np.expand_dims(data['native_fine'].astype(np.float32), axis=0)
+            mid_feat = np.expand_dims(data['native_mid'].astype(np.float32), axis=0)
+
+            gt_path = find_mask_path(base, test_mask_dirs)
+            if gt_path is None:
+                missing_gt += 1
+                continue
+
+            gt_native = cv2.imread(gt_path, cv2.IMREAD_GRAYSCALE)
+            if gt_native is None:
+                continue
+            native_h, native_w = gt_native.shape[:2]
+            gt_native_bin = (gt_native > 127).astype(np.float32)
+
+            t0 = time.time()
+            pred_224 = model.predict(
+                {'deep_input': deep_feat, 'native_fine_input': fine_feat, 'native_mid_input': mid_feat},
+                verbose=0
+            )[0, :, :, 0]
+            inference_times.append(time.time() - t0)
+
+            pred_native = cv2.resize(pred_224, (native_w, native_h), interpolation=cv2.INTER_LINEAR)
+            pred_native_bin = (pred_native > 0.5).astype(np.float32)
+
+            metrics = compute_metrics_np(gt_native_bin, pred_native_bin)
+            metrics['Filename'] = base
+            all_metrics.append(metrics)
+
+        except Exception as e:
+            logger.error(f"[{ablation_name}] Error on {base}: {str(e)}")
+            continue
+
+        if (idx + 1) % 200 == 0:
+            print(f"  [{ablation_name}] {idx + 1}/{len(feature_files)} evaluated")
+
+    if missing_gt > 0:
+        print(f"  [WARNING] [{ablation_name}] {missing_gt} images had no native GT mask.")
+
+    df = pd.DataFrame(all_metrics)
+    per_image_path = os.path.join(output_dir, f'{ablation_name}_test_metrics_native.xlsx')
+    if len(df) > 0:
+        df.to_excel(per_image_path, index=False)
+
+    avg_inference_ms = 1000 * np.mean(inference_times) if inference_times else float('nan')
+
+    summary = {
+        "ablation": ablation_name,
+        "description": cfg["description"],
+        "n_images": len(df),
+        "mean_Precision": float(df['Precision'].mean()) if len(df) else np.nan,
+        "mean_Recall": float(df['Recall'].mean()) if len(df) else np.nan,
+        "mean_F1": float(df['F1'].mean()) if len(df) else np.nan,
+        "mean_IoU": float(df['IoU'].mean()) if len(df) else np.nan,
+        "mean_MCC": float(df['MCC'].mean()) if len(df) else np.nan,
+        "total_params": int(total_params),
+        "avg_inference_ms_per_image": float(avg_inference_ms),
+    }
+    print(f"  [{ablation_name}] mean F1={summary['mean_F1']:.4f}, "
+          f"mean IoU={summary['mean_IoU']:.4f}, params={total_params:,}")
+
+    tf.keras.backend.clear_session()
+    return summary
+
+# ------------------------- Main: loop over all ablations ------------------
+
+def evaluate_all(test_feature_dir, test_mask_dirs, weight_paths, output_dir,
+                  configs=None, search_root=None):
+    configs = configs or ABLATION_CONFIGS
+    os.makedirs(output_dir, exist_ok=True)
+
+    results = []
+    for name, cfg in configs.items():
+        explicit = weight_paths.get(name)
+        resolved = locate_weights(name, explicit, search_root)
+        if resolved is None:
+            print(f"[SKIP] Could not locate weights for '{name}'. "
+                  f"Set ABLATION_WEIGHT_PATHS['{name}'] explicitly or check WEIGHT_SEARCH_ROOT.")
+            continue
+        print(f"\n=== Evaluating: {name} ({cfg['description']}) ===")
+        print(f"  weights: {resolved}")
+        summary = evaluate_one(name, cfg, resolved, test_feature_dir, test_mask_dirs, output_dir)
+        results.append(summary)
+        # write incrementally so a crash mid-way doesn't lose earlier results
+        pd.DataFrame(results).to_csv(os.path.join(output_dir, 'ablation_test_results.csv'), index=False)
+
+    df = pd.DataFrame(results)
+    if len(df) > 0:
+        excel_path = os.path.join(output_dir, 'ablation_test_results.xlsx')
+        df.to_excel(excel_path, index=False)
+        print("\n=== COMBINED ABLATION TEST RESULTS (Table 8-ready) ===")
+        print(df[['ablation', 'description', 'n_images', 'mean_Precision',
+                   'mean_Recall', 'mean_F1', 'mean_IoU', 'mean_MCC', 'total_params',
+                   'avg_inference_ms_per_image']])
+        print(f"\nSaved to: {excel_path}")
+    return df
+
+# ------------------------- Main ---------------------------------------
+
+def main():
+    test_feature_dir = r"/....../Test_features"
+    test_mask_dirs = [
+        r"/......./GT_mask",
+    ]
+    output_dir = r"/........./TestResults"
+
+    
+    ABLATION_WEIGHT_PATHS = {
+        "baseline": None,
+        "cscdm_only": None,
+        "cscdm_spectral": None,
+        "cscdm_corr": None,
+        "full_model": r"/home/kunj.bihari/SEEMA/Copy_Move/August_features/August_model/Ablations_v5_attention/proposed_model/full_model/full_model.h5",
+    }
+
+    
+    WEIGHT_SEARCH_ROOT = r"/home/kunj.bihari/SEEMA/Copy_Move/August_features/August_model/Ablations_v5_attention"
+
+    evaluate_all(test_feature_dir, test_mask_dirs, ABLATION_WEIGHT_PATHS,
+                 output_dir, search_root=WEIGHT_SEARCH_ROOT)
+
+
+if __name__ == "__main__":
+    main()
