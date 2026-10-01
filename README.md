@@ -19,6 +19,12 @@ Three branches process these features in parallel:
 Outputs from the three branches are merged and passed to a decoder that upsamples back to full resolution. An attention gate filters the finest-resolution skip connection before it reaches the decoder, letting through boundary-relevant detail while suppressing background noise. A composite loss (region overlap, boundary alignment, and class-balanced classification terms) drives training.
 
 ## Repository Structure
+tensorflow>=2.10
+numpy
+opencv-python
+pandas
+openpyxl
+
 
 ```
 src/
