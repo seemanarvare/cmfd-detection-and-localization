@@ -61,10 +61,11 @@ os.makedirs(train_feature_dir, exist_ok=True)
 os.makedirs(val_feature_dir, exist_ok=True)
 
 # ------------------------------------------------------------------
-# Native scales for the dual-scale MSA module.
-# Scale A: finer/shallower (Dense Block 1 end)  -> genuinely different
-#          receptive field & frequency content than Scale B.
-# Scale B: the one used previously (Dense Block 2 end).
+# Native-resolution skip features for the dual-scale MSA module.
+# Scale A: finer feature at 56x56 spatial resolution.
+# Scale B: mid-level feature at 28x28 spatial resolution.
+# The layers are selected from the DenseNet121 backbone based on
+# their native spatial resolution.
 # ------------------------------------------------------------------
 NATIVE_HW_FINE = 56    # Scale A
 NATIVE_HW_MID = 28     # Scale B
@@ -83,10 +84,9 @@ def process_mask(mask_path):
 
 # ------------------------------------------------------------------
 # Robust layer lookup: find the LAST layer whose output spatial size
-# matches target_hw (most refined features at that resolution, i.e.
-# the final concat of the corresponding dense block before the next
-# transition/downsampling). Shape-based, so it is robust across
-# TensorFlow/Keras versions where exact layer names can differ.
+# matches target_hw. Layer selection is based on spatial resolution
+# rather than a fixed layer name, making the extraction robust to
+# TensorFlow/Keras versions where exact layer names may differ.
 # ------------------------------------------------------------------
 def _dump_layer_shapes(model, log_path='layer_shapes_debug.txt'):
     """Diagnostic helper: writes every layer's name + output shape to a file
