@@ -14,7 +14,7 @@ from tensorflow.keras.applications.densenet import preprocess_input
 # Logging configuration
 # ------------------------------------------------------------------
 logging.basicConfig(
-    filename='feature_extraction_v2.log',
+    filename='feature_extraction_v3.log',
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
@@ -39,23 +39,25 @@ else:
 
 # ------------------------------------------------------------------
 # Dataset paths (Training & Validation only)
+# For a test set, call extract_features() with the test image/mask
+# directories and a separate output directory (see main()).
 # ------------------------------------------------------------------
 train_image_dirs = [
-    r"E:\ DOC\DEEPLAB_V3+_data\IMAGE"
+    r"E:\..........\image"
 ]
 train_mask_dirs = [
-    r"E:\ DOC\DEEPLAB_V3+_data\MASK"
+    r"E:\...........\mask"
 ]
 
 val_image_dirs = [
-    r"H:\......\image"
+    r"E:\...........\image"
 ]
 val_mask_dirs = [
-    r"H:\.....\mask"
+    r"E:\............\mask"
 ]
 
-train_feature_dir = r"E:\.....\Train_features"
-val_feature_dir   = r"H:\.....\Val_features"
+train_feature_dir = r"E:\.........\train"
+val_feature_dir   = r"E:\..........\train"
 
 os.makedirs(train_feature_dir, exist_ok=True)
 os.makedirs(val_feature_dir, exist_ok=True)
@@ -143,11 +145,35 @@ def find_native_skip_layer(model, target_hw, exclude_names=None):
     return chosen
 
 # ------------------------------------------------------------------
-# Feature extraction function
+# Mask lookup helper (same naming rules as before:
+# <name>_mask.<ext> or <name>_gt.<ext>)
 # ------------------------------------------------------------------
-def extract_features(image_dirs, mask_dirs, output_dir, dataset_type, batch_size=32):
+def find_mask_path(filename, mask_dirs):
+    for mdir in mask_dirs:
+        for ext in ['png', 'jpg', 'bmp', 'tif']:
+            candidate = os.path.join(mdir, f"{filename}_mask.{ext}")
+            if os.path.exists(candidate):
+                return candidate
+            candidate = os.path.join(mdir, f"{filename}_gt.{ext}")
+            if os.path.exists(candidate):
+                return candidate
+    return None
 
-    logger.info(f"Starting feature extraction for {dataset_type} set")
+# ------------------------------------------------------------------
+# Feature extraction function
+#
+# allow_empty_for_missing:
+#   False (default) -> an image with NO matching GT mask is logged,
+#                      counted and SKIPPED (no silent zero-fill).
+#   True            -> the missing mask is replaced by an all-zero mask
+#                      (use only if such images are intentionally
+#                      authentic/untampered). Still logged and counted.
+# ------------------------------------------------------------------
+def extract_features(image_dirs, mask_dirs, output_dir, dataset_type,
+                     batch_size=32, allow_empty_for_missing=False):
+
+    logger.info(f"Starting feature extraction for {dataset_type} set "
+                f"(allow_empty_for_missing={allow_empty_for_missing})")
 
     backbone = DenseNet121(
         include_top=False,
@@ -180,6 +206,8 @@ def extract_features(image_dirs, mask_dirs, output_dir, dataset_type, batch_size
 
     processed = 0
     skipped = 0
+    missing_masks = 0
+    missing_names = []
     start_time = time.time()
 
     for i in range(0, len(image_files), batch_size):
@@ -195,21 +223,15 @@ def extract_features(image_dirs, mask_dirs, output_dir, dataset_type, batch_size
                 img_array = img_to_array(img)
                 filename = os.path.splitext(os.path.basename(img_path))[0]
 
-                mask_path = None
-                for mdir in mask_dirs:
-                    for ext in ['png', 'jpg', 'bmp', 'tif']:
-                        candidate = os.path.join(mdir, f"{filename}_mask.{ext}")
-                        if os.path.exists(candidate):
-                            mask_path = candidate
-                            break
-                        candidate = os.path.join(mdir, f"{filename}_gt.{ext}")
-                        if os.path.exists(candidate):
-                            mask_path = candidate
-                            break
-                    if mask_path:
-                        break
+                mask_path = find_mask_path(filename, mask_dirs)
 
                 if mask_path is None:
+                    missing_masks += 1
+                    missing_names.append(filename)
+                    logger.warning(f"[{dataset_type}] No GT mask found for '{filename}'")
+                    if not allow_empty_for_missing:
+                        skipped += 1
+                        continue  # skip image; do NOT create a zero mask
                     mask = np.zeros((224, 224, 1), dtype=np.float32)
                 else:
                     mask = process_mask(mask_path)
@@ -239,7 +261,20 @@ def extract_features(image_dirs, mask_dirs, output_dir, dataset_type, batch_size
             processed += 1
 
         elapsed = time.time() - start_time
-        logger.info(f"{dataset_type}: {processed} processed, {skipped} skipped, time {elapsed:.2f}s")
+        logger.info(f"{dataset_type}: {processed} processed, {skipped} skipped, "
+                    f"{missing_masks} missing masks, time {elapsed:.2f}s")
+
+    # Final summary (this line is the evidence for "0 missing masks")
+    logger.info(f"{dataset_type}: FINAL -> total images {len(image_files)}, "
+                f"processed {processed}, skipped {skipped}, missing masks {missing_masks}")
+    print(f"[SUMMARY] {dataset_type}: processed={processed}, skipped={skipped}, "
+          f"missing masks={missing_masks}")
+
+    if missing_names:
+        out_txt = f"missing_masks_{dataset_type}.txt"
+        with open(out_txt, "w") as f:
+            f.write("\n".join(missing_names))
+        logger.warning(f"[{dataset_type}] Names of images without masks written to {out_txt}")
 
     logger.info(f"Completed {dataset_type} feature extraction")
 
@@ -266,6 +301,14 @@ def main():
         output_dir=val_feature_dir,
         dataset_type='validation'
     )
+
+    # Test set (if extracted with this same script), for example:
+    # extract_features(
+    #     image_dirs=[r"<test image dir>"],
+    #     mask_dirs=[r"<test mask dir>"],
+    #     output_dir=r"<test feature dir>",
+    #     dataset_type='test'
+    # )
 
 if __name__ == "__main__":
     main()
