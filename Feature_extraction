@@ -41,10 +41,10 @@ else:
 # Dataset paths (Training & Validation only)
 # ------------------------------------------------------------------
 train_image_dirs = [
-    r"E:\SEEMA DOC\DEEPLAB_V3+_data\IMAGE"
+    r"E:\ DOC\DEEPLAB_V3+_data\IMAGE"
 ]
 train_mask_dirs = [
-    r"E:\SEEMA DOC\DEEPLAB_V3+_data\MASK"
+    r"E:\ DOC\DEEPLAB_V3+_data\MASK"
 ]
 
 val_image_dirs = [
