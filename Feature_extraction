@@ -57,7 +57,7 @@ val_mask_dirs = [
 ]
 
 train_feature_dir = r"E:\.........\train"
-val_feature_dir   = r"E:\..........\train"
+val_feature_dir   = r"E:\..........\val"
 
 os.makedirs(train_feature_dir, exist_ok=True)
 os.makedirs(val_feature_dir, exist_ok=True)
